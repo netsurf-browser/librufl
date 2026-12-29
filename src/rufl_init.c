@@ -19,6 +19,7 @@
 #include <oslib/font.h>
 #include <oslib/hourglass.h>
 #include <oslib/os.h>
+#include <oslib/osfile.h>
 #include <oslib/osfscontrol.h>
 #include <oslib/taskwindow.h>
 #include <oslib/wimp.h>
@@ -36,7 +37,8 @@ struct rufl_font_list_entry *rufl_font_list = NULL;
 size_t rufl_font_list_entries = 0;
 const char **rufl_family_list = NULL;
 size_t rufl_family_list_entries = 0;
-struct rufl_family_map_entry *rufl_family_map = NULL;
+struct rufl_family_map_entry_storage *rufl_family_map = NULL;
+size_t rufl_family_map_entries = 0;
 os_error *rufl_fm_error = NULL;
 void *rufl_family_menu = NULL;
 struct rufl_cache_entry rufl_cache[rufl_CACHE_SIZE];
@@ -49,6 +51,12 @@ char rufl_status_buffer[80];
 bool rufl_log_got_start_time;
 time_t rufl_log_start_time;
 #endif
+
+/* A bounded string type */
+typedef struct {
+	const char *ptr;
+	size_t len;
+} rufl_str;
 
 /** An entry in rufl_weight_table. */
 struct rufl_weight_table_entry {
@@ -91,7 +99,7 @@ static bool rufl_is_space(unsigned int u);
 static rufl_code rufl_init_scan_font_old(unsigned int font_index);
 static rufl_code rufl_init_scan_font_in_encoding(const char *font_name, 
 		const char *encoding, struct rufl_character_set *charset,
-		struct rufl_unicode_map *umap, unsigned int *last);
+		struct rufl_unicode_map *umap);
 static rufl_code rufl_init_populate_unicode_map(font_f f,
 		struct rufl_unicode_map *umap);
 static rufl_code rufl_init_read_encoding(font_f font,
@@ -266,6 +274,97 @@ rufl_code rufl_init(void)
 }
 
 
+static rufl_code rufl_init_add_family_map_entry(struct rufl_font_list_entry *f,
+		size_t famidx, size_t fidx)
+{
+	struct rufl_family_map_entry_storage e;
+	struct rufl_family_map_entry_storage *fmentry;
+	rufl_code code = rufl_OK;
+
+	rufl_family_map_entry_populate(&e, famidx, f->weight, f->slant, fidx);
+
+	fmentry = rufl_family_map_find(&e, rufl_family_map_cmp);
+
+	/* Insert this font into the family map, preferring fonts
+	 * with no unknown weight or style in their name, so that,
+	 * for example, Alps.Light takes priority over Alps.Cond.Light
+	 */
+	if (fmentry == NULL) {
+		code = rufl_family_map_append(&e);
+	} else if (!f->special) {
+		rufl_family_map_entry_populate(fmentry, famidx, f->weight,
+				f->slant, fidx);
+	}
+
+	return code;
+}
+
+
+static int rufl_font_list_entry_cmp(const void *keyval, const void *datum)
+{
+	const struct rufl_font_list_entry *key = keyval;
+	const struct rufl_font_list_entry *entry = datum;
+	return strcasecmp(key->identifier, entry->identifier);
+}
+
+
+/**
+ * Normalise the family and font lists
+ */
+static rufl_code rufl_init_normalise_lists(void)
+{
+	const char *prev_family = NULL;
+	size_t prev_famidx = 0;
+	rufl_code code;
+
+	/* The family list is already sorted because it contains
+	 * local names as returned by Font_ListFonts */
+
+	/* Sort the font list by identifier */
+	qsort(rufl_font_list, rufl_font_list_entries, sizeof rufl_font_list[0],
+			rufl_font_list_entry_cmp);
+
+	/* Resolve indices now that the data is in place */
+	for (size_t fidx = 0; fidx < rufl_font_list_entries; fidx++) {
+		size_t famidx;
+		struct rufl_font_list_entry *f = &rufl_font_list[fidx];
+		const char *family = (const char *) (void *) f->charset;
+
+		/* Clean up evidence of temporary use of the charset field */
+		f->charset = NULL;
+
+		/* Find the family index */
+		if (family == prev_family) {
+			/* Unchanged from the previous one */
+			famidx = prev_famidx;
+		} else {
+			/* Family has changed: look for it */
+			for (famidx = 0; famidx < rufl_family_list_entries;
+					famidx++) {
+				if (rufl_family_list[famidx] == family)
+					break;
+			}
+			assert(famidx < rufl_family_list_entries);
+
+			/* Save the answer for next time */
+			prev_family = family;
+			prev_famidx = famidx;
+		}
+
+		/* Insert the family index into the font */
+		f->family = famidx;
+
+		/* Insert into the family map */
+		code = rufl_init_add_family_map_entry(f, famidx, fidx);
+		if (code != rufl_OK) {
+			return code;
+		}
+	}
+
+	return rufl_OK;
+}
+
+
 /**
  * Build list of font in rufl_font_list and list of font families
  * in rufl_family_list.
@@ -278,9 +377,19 @@ rufl_code rufl_init_font_list(void)
 	char identifier[80], local_name[80];
 
 	/* Permit up to 65535 font faces (we rely on 16bits of storage
-	 * being sufficient in the substitution tables. */
+	 * being sufficient in the substitution tables). This is valid
+	 * until the point that Font_ListFonts is altered to use more
+	 * than 16bits for its counter. */
 	while (context != -1 && rufl_font_list_entries < UINT16_MAX) {
-		/* read identifier */
+		/* Read identifier.
+		 *
+		 * Note: Font_ListFonts will return the enumerated
+		 * entries sorted by *local name*. Thus, if localisation
+		 * of font names has occurred and local names sort
+		 * differently from the identifiers, the *identifiers*
+		 * will *not* be returned in a sorted order. This holds
+		 * true even if the local font name is not requested.
+		 */
 		rufl_fm_error = xfont_list_fonts((byte *)identifier,
 				font_RETURN_FONT_NAME |
 				font_RETURN_LOCAL_FONT_NAME |
@@ -304,58 +413,199 @@ rufl_code rufl_init_font_list(void)
 		}
 	}
 
+	code = rufl_init_normalise_lists();
+	if (code != rufl_OK) {
+		LOG("rufl_init_normalise_lists: 0x%x", code);
+		return code;
+	}
+
 	return rufl_OK;
 }
 
-
-rufl_code rufl_init_add_font(const char *identifier, const char *local_name)
+static rufl_code rufl_init_font_inspect_fm_type(struct rufl_font_list_entry *f,
+		char prefix[1024], char *prefix_end)
 {
-	int size;
-	struct rufl_font_list_entry *font_list;
-	char *dot;
-	const char **family_list;
-	const char *family, *part;
-	unsigned int weight = 0;
-	unsigned int slant = 0;
-	bool special = false;
-	struct rufl_family_map_entry *family_map;
-	unsigned int i;
-	struct rufl_weight_table_entry *entry;
+	const char *p;
+	int size, spare;
+	fileswitch_object_type obj_type;
 
-	/* Check that:
-	 * a) it's not a RiScript generated font
-	 * b) it's not a TeX font	 */
+	/* Set a sensible default */
+	f->fm_type = rufl_FM_FONT_TYPE_SYMBOL_NO_ENCODING;
 
-	/* Read required buffer size */
-	rufl_fm_error = xosfscontrol_canonicalise_path(identifier, 0,
-			"Font$Path", 0, 0, &size);
+	/* Ensure that the buffer has sufficient remaining space */
+	if (prefix_end - prefix > 1024 - 10) {
+		LOG("rufl_init_font_inspect_fm_type: %s",
+				"Insufficient buffer space");
+		return rufl_OUT_OF_MEMORY;
+	}
+
+	/* Look for an IntMetrics file. We follow the same logic as the
+	 * UCS Font Manager and search for the first thing matching "IntMet*"
+	 * rather than doing the old thing of looking for an Encoding
+	 * file, consulting its RISCOS_BasedOn flag and then looking
+	 * for the corresponding IntMetric<N> file, falling back to
+	 * bare IntMetrics by default.
+	 */
+	strncpy(prefix_end, "IntMet*", 1024 - (prefix_end - prefix) - 1);
+	prefix[1024 - 1] = 0;
+
+	rufl_fm_error = xosfscontrol_canonicalise_path(prefix, 0, 0, 0, 0,
+			&size);
 	if (rufl_fm_error) {
-		LOG("xosfscontrol_canonicalise_path(\"%s\", ...): 0x%x: %s",
-				identifier,
-				rufl_fm_error->errnum,
+		LOG("xosfscontrol_canonicalise_path(\"%s\", ...): 0x%08x: %s",
+				prefix, rufl_fm_error->errnum,
 				rufl_fm_error->errmess);
 		return rufl_OK;
 	}
 	/* size is -(space required - 1) so negate and add 1 */
 	size = -size + 1;
 
-	/* Create buffer and canonicalise path */
 	char fullpath[size];
-	rufl_fm_error = xosfscontrol_canonicalise_path(identifier,
-			fullpath, "Font$Path", 0, size, 0);
+	rufl_fm_error = xosfscontrol_canonicalise_path(prefix, fullpath, 0,
+			0, size, &spare);
 	if (rufl_fm_error) {
-		LOG("xosfscontrol_canonicalise_path(\"%s\", ...): 0x%x: %s",
-				identifier,
-				rufl_fm_error->errnum,
+		LOG("xosfscontrol_canonicalise_path(\"%s\", ...): 0x%08x: %s",
+				prefix, rufl_fm_error->errnum,
 				rufl_fm_error->errmess);
 		return rufl_OK;
 	}
 
-	/* LOG("%s", fullpath); */
+	/* Inspect the filename suffix to distinguish between
+	 * Symbol and Language fonts */
+	for (p = fullpath + size - spare; p > fullpath; p--) {
+		if (*(p-1) < '0' || '9' < *(p-1))
+			break;
+	}
+	if (p < fullpath + size - spare) {
+		/* Language font: compute BaseN */
+		int base = 0;
+		while (*p != '\0') {
+			base = (base * 10) + (*p - '0');
+			p++;
+		}
+		if (base == 0) {
+			f->fm_type = rufl_FM_FONT_TYPE_LANGUAGE_BASE0;
+		} else {
+			f->fm_type = rufl_FM_FONT_TYPE_LANGUAGE_BASEN;
+		}
+		return rufl_OK;
+	}
 
-	if (strstr(fullpath, "RiScript") || strstr(fullpath, "!TeXFonts"))
+	/* An IntMetrics file exists, so this is a symbol font.
+	 * Does it have an Encoding file? */
+	strncpy(prefix_end, "Encoding",
+			1024 - (prefix_end - prefix) - 1);
+	prefix[1024 - 1] = 0;
+
+	rufl_fm_error = xosfile_read_stamped_no_path(prefix, &obj_type,
+			0, 0, 0, 0, 0);
+	if (rufl_fm_error) {
+		LOG("xosfile_read_stamped_no_path: 0x%x: %s",
+				rufl_fm_error->errnum,
+				rufl_fm_error->errmess);
+		return rufl_IO_ERROR;
+	}
+
+	if (obj_type == osfile_IS_FILE) {
+		f->fm_type = rufl_FM_FONT_TYPE_SYMBOL_WITH_ENCODING;
+	}
+
+	return rufl_OK;
+}
+
+
+static rufl_code rufl_init_categorise_font(const char *identifier,
+		char prefix[1024], char *prefix_end,
+		struct rufl_font_list_entry *f)
+{
+	const char *dot;
+	struct rufl_weight_table_entry *entry;
+	rufl_code code;
+
+	/* Determine weight and slant by inspecting the identifier. */
+	dot = strchr(identifier, '.');
+	while (dot) {
+		rufl_str part;
+		part.ptr = dot + 1;
+		dot = strchr(part.ptr, '.');
+		part.len = dot ? (size_t) (dot - part.ptr) : strlen(part.ptr);
+
+		if (strncasecmp(part.ptr, "Italic", part.len) == 0 ||
+				strncasecmp(part.ptr, "Oblique",
+					part.len) == 0) {
+			f->slant = 1;
+			continue;
+		}
+		entry = bsearch(&part, rufl_weight_table,
+				sizeof rufl_weight_table /
+				sizeof rufl_weight_table[0],
+				sizeof rufl_weight_table[0],
+				rufl_weight_table_cmp);
+		if (entry)
+			f->weight = entry->weight;
+		else
+			f->special = 1;  /* unknown weight or style */
+	}
+	if (!f->weight)
+		f->weight = 4;
+	f->weight--;
+
+	/* Determine the Font Manager type of this font */
+	code = rufl_init_font_inspect_fm_type(f, prefix, prefix_end);
+	if (code != rufl_OK) {
+		return code;
+	}
+
+	return rufl_OK;
+}
+
+rufl_code rufl_init_add_font(const char *identifier, const char *local_name)
+{
+	char prefix[1024];
+	char *prefix_end;
+	struct rufl_font_list_entry *font_list;
+	char *dot;
+	const char **family_list;
+	const char *family;
+	struct rufl_font_list_entry *f;
+	font_f font;
+	rufl_code err;
+
+	/* Open the font with no explicit encoding (it doesn't matter
+	 * for our needs here -- we only want to read its prefix) */
+	rufl_fm_error = xfont_find_font(identifier, 160, 160, 0, 0,
+			&font, 0, 0);
+	if (rufl_fm_error) {
+		LOG("xfont_find_font(\"%s\"): 0x%x: %s", identifier,
+				rufl_fm_error->errnum, rufl_fm_error->errmess);
+		return rufl_OK;
+	}
+
+	/* Read the font's prefix so that we can inspect its data files.
+	 * We cannot directly obtain the correct encoding file path
+	 * via xfont_read_encoding_filename because that results in the
+	 * wrong answer when the system alphabet is UTF8.
+	 */
+	rufl_fm_error = xfont_read_font_prefix(font, prefix, sizeof prefix,
+			&prefix_end);
+	if (rufl_fm_error) {
+		LOG("xfont_read_font_prefix: 0x%x: %s",
+				rufl_fm_error->errnum, rufl_fm_error->errmess);
+		xfont_lose_font(font);
+		return rufl_OK;
+	}
+
+	/* Done with font handle */
+	xfont_lose_font(font);
+
+	/* Check that:
+	 * a) it's not a RiScript generated font
+	 * b) it's not a TeX font	 */
+
+	if (strstr(prefix, "RiScript") || strstr(prefix, "!TeXFonts")) {
 		/* Ignore this font */
 		return rufl_OK;
+	}
 
 	/* add identifier to rufl_font_list */
 	font_list = realloc(rufl_font_list, sizeof rufl_font_list[0] *
@@ -363,42 +613,34 @@ rufl_code rufl_init_add_font(const char *identifier, const char *local_name)
 	if (!font_list)
 		return rufl_OUT_OF_MEMORY;
 	rufl_font_list = font_list;
-	rufl_font_list[rufl_font_list_entries].identifier = strdup(identifier);
-	if (!rufl_font_list[rufl_font_list_entries].identifier)
+	f = &rufl_font_list[rufl_font_list_entries];
+	memset(f, 0, sizeof(*f));
+
+	err = rufl_init_categorise_font(identifier, prefix, prefix_end, f);
+	if (err != rufl_OK) {
+		/* Categorisation failed: ignore this font */
+		return rufl_OK;
+	}
+
+	f->identifier = strdup(identifier);
+	if (!f->identifier)
 		return rufl_OUT_OF_MEMORY;
-	rufl_font_list[rufl_font_list_entries].charset = NULL;
-	rufl_font_list[rufl_font_list_entries].umap = NULL;
-	rufl_font_list[rufl_font_list_entries].num_umaps = 0;
+
 	rufl_font_list_entries++;
 
-	/* determine family, weight, and slant */
+	/* For historic reasons, RUfl family names are localized.
+	 * However, there is no guarantee whatsoever that the localized
+	 * name bears any resemblance to the font identifier (not least,
+	 * with the exception of the optional trailing "*", the value of
+	 * the Messages file entry is entirely free-form).
+	 * Therefore, this family grouping logic only actually works
+	 * when font names are untranslated or the translated names
+	 * have the same shape as the identifier.
+	 */
 	dot = strchr(local_name, '.');
 	family = local_name;
 	if (dot)
 		*dot = 0;
-	while (dot) {
-		part = dot + 1;
-		dot = strchr(part, '.');
-		if (dot)
-			*dot = 0;
-		if (strcasecmp(part, "Italic") == 0 ||
-				strcasecmp(part, "Oblique") == 0) {
-			slant = 1;
-			continue;
-		}
-		entry = bsearch(part, rufl_weight_table,
-				sizeof rufl_weight_table /
-				sizeof rufl_weight_table[0],
-				sizeof rufl_weight_table[0],
-				rufl_weight_table_cmp);
-		if (entry)
-			weight = entry->weight;
-		else
-			special = true;  /* unknown weight or style */
-	}
-	if (!weight)
-		weight = 4;
-	weight--;
 
 	if (rufl_family_list_entries == 0 || strcasecmp(family,
 			rufl_family_list[rufl_family_list_entries - 1]) != 0) {
@@ -410,46 +652,31 @@ rufl_code rufl_init_add_font(const char *identifier, const char *local_name)
 			return rufl_OUT_OF_MEMORY;
 		rufl_family_list = family_list;
 
-		family_map = realloc(rufl_family_map,
-				sizeof rufl_family_map[0] *
-				(rufl_family_list_entries + 1));
-		if (!family_map)
-			return rufl_OUT_OF_MEMORY;
-		rufl_family_map = family_map;
-
 		family = strdup(family);
 		if (!family)
 			return rufl_OUT_OF_MEMORY;
 
 		rufl_family_list[rufl_family_list_entries] = family;
-		for (i = 0; i != 9; i++)
-			rufl_family_map[rufl_family_list_entries].font[i][0] =
-			rufl_family_map[rufl_family_list_entries].font[i][1] =
-					NO_FONT;
 		rufl_family_list_entries++;
 	}
 
-	struct rufl_family_map_entry *e =
-			&rufl_family_map[rufl_family_list_entries - 1];
-	/* prefer fonts with no unknown weight or style in their name, so that,
-	 * for example, Alps.Light takes priority over Alps.Cond.Light */
-	if (e->font[weight][slant] == NO_FONT || !special)
-		e->font[weight][slant] = rufl_font_list_entries - 1;
-
-	rufl_font_list[rufl_font_list_entries - 1].family =
-			rufl_family_list_entries - 1;
-	rufl_font_list[rufl_font_list_entries - 1].weight = weight;
-	rufl_font_list[rufl_font_list_entries - 1].slant = slant;
+	/* Temporarily save the family name pointer in the font's charset
+	 * field. This allows us to sort both lists and then fill in the
+	 * array indices afterwards. This is safe because the charset field
+	 * will not be used until after we have constructed these lists
+	 * (and after the list construction the pointers are guaranteed
+	 * to be NULL). */
+	f->charset = (struct rufl_character_set *) (void *) rufl_family_list[
+			rufl_family_list_entries - 1];
 
 	return rufl_OK;
 }
 
-
 int rufl_weight_table_cmp(const void *keyval, const void *datum)
 {
-	const char *key = keyval;
+	const rufl_str *key = keyval;
 	const struct rufl_weight_table_entry *entry = datum;
-	return strcasecmp(key, entry->name);
+	return strncasecmp(key->ptr, entry->name, key->len);
 }
 
 static struct rufl_character_set *rufl_init_alloc_plane(uint8_t index)
@@ -641,10 +868,55 @@ static rufl_code find_plane_cb(void *pw, uint32_t glyph_idx, uint32_t ucs4)
 	(void) glyph_idx;
 
 	/* Skip DELETE and C0/C1 controls */
-	if (ucs4 > 0x0020 && (ucs4 < 0x007f || 0x009f < ucs4))
-		planes[(ucs4 >> 16) & 0x1f] = (struct rufl_character_set *) 1;
+	if (ucs4 < 0x0020 && (0x007f <= ucs4 && ucs4 <= 0x009f))
+		return rufl_OK;
+
+	/* Ignore the "End User subarea" of the Private Use Area.
+	 *
+	 * The UCS Font Manager uses these codepoints to represent
+	 * unmapped names found in the font's (base) encoding
+	 * (i.e. names which do not appear in the Adobe Glyph List)
+	 * as per the guidance in v1.1 of Adobe's "Unicode and Glyph Names".
+	 *
+	 * While we could parse the relevant Encoding file to recover
+	 * the original glyph names and attempt to divine meaning from
+	 * them, doing so is both complex and excessive. Just accept
+	 * that the handful of glyphs in question (14 in /Base0, plus
+	 * the 32 unreachable glyphs in chunk 0) cannot be used.
+	 */
+	if (0xe000 <= ucs4 && ucs4 <= 0xefff)
+		return rufl_OK;
+
+	planes[(ucs4 >> 16) & 0x1f] = (struct rufl_character_set *) 1;
 
 	return rufl_OK;
+}
+
+static void mark_codepoint_present(struct rufl_character_set **planes,
+		uint32_t ucs4)
+{
+	const unsigned int plane = (ucs4 >> 16) & 0x1f;
+	const unsigned int blk = (ucs4 >> 8) & 0xff;
+	const unsigned int byte = (ucs4 >> 3) & 31;
+	const unsigned int bit = ucs4 & 7;
+
+	/* Allocate block, if it's currently empty */
+	if (planes[plane]->index[blk] == BLOCK_EMPTY) {
+		unsigned int last_used = PLANE_SIZE(planes[plane]->metadata);
+		if (last_used < BLOCK_EMPTY) {
+			planes[plane]->index[blk] = last_used;
+			planes[plane]->metadata =
+				(planes[plane]->metadata & 0xffff0000) |
+				(last_used + 1);
+		}
+	}
+
+	/* Set bit for codepoint in bitmap, if bitmap exists */
+	if (planes[plane]->index[blk] < BLOCK_EMPTY) {
+		planes[plane]->block[
+			planes[plane]->index[blk]
+		][byte] |= 1 << bit;
+	}
 }
 
 struct find_glyph_ctx {
@@ -664,6 +936,10 @@ static rufl_code find_glyph_cb(void *pw, uint32_t glyph_idx, uint32_t ucs4)
 
 	/* Skip DELETE and C0/C1 controls */
 	if (ucs4 < 0x0020 || (0x007f <= ucs4 && ucs4 <= 0x009f))
+		return rufl_OK;
+
+	/* Ignore the "End User subarea" of the Private Use Area. */
+	if (0xe000 <= ucs4 && ucs4 <= 0xefff)
 		return rufl_OK;
 
 	if (ucs4 % 0x200 == 0)
@@ -697,30 +973,7 @@ static rufl_code find_glyph_cb(void *pw, uint32_t glyph_idx, uint32_t ucs4)
 		 * fonts do this) */
 	} else {
 		/* present */
-		const unsigned int plane = (ucs4 >> 16) & 0x1f;
-		const unsigned int blk = (ucs4 >> 8) & 0xff;
-		const unsigned int byte = (ucs4 >> 3) & 31;
-		const unsigned int bit = ucs4 & 7;
-
-		/* Allocate block, if it's currently empty */
-		if (ctx->planes[plane]->index[blk] == BLOCK_EMPTY) {
-			unsigned int last_used =
-				PLANE_SIZE(ctx->planes[plane]->metadata);
-			if (last_used < BLOCK_EMPTY) {
-				ctx->planes[plane]->index[blk] = last_used;
-				ctx->planes[plane]->metadata =
-					(ctx->planes[plane]->metadata &
-					 0xffff0000) |
-					(last_used + 1);
-			}
-		}
-
-		/* Set bit for codepoint in bitmap, if bitmap exists */
-		if (ctx->planes[plane]->index[blk] < BLOCK_EMPTY) {
-			ctx->planes[plane]->block[
-				ctx->planes[plane]->index[blk]
-			][byte] |= 1 << bit;
-		}
+		mark_codepoint_present(ctx->planes, ucs4);
 	}
 
 	return rufl_OK;
@@ -834,7 +1087,6 @@ rufl_code rufl_init_scan_font_old(unsigned int font_index)
 	struct rufl_unicode_map *umap = NULL;
 	unsigned int num_umaps = 0;
 	unsigned int i;
-	unsigned int last_used = 0;
 	rufl_code code;
 	font_list_context context = 0;
 	char encoding[80];
@@ -885,7 +1137,7 @@ rufl_code rufl_init_scan_font_old(unsigned int font_index)
 		num_umaps++;
 
 		code = rufl_init_scan_font_in_encoding(font_name, encoding,
-				charset, umap + (num_umaps - 1), &last_used);
+				charset, umap + (num_umaps - 1));
 		/* Not finding the font isn't fatal */
 		if (code == rufl_FONT_MANAGER_ERROR &&
 				(rufl_fm_error->errnum ==
@@ -952,7 +1204,7 @@ rufl_code rufl_init_scan_font_old(unsigned int font_index)
 		num_umaps++;
 
 		code = rufl_init_scan_font_in_encoding(font_name, NULL,
-				charset, umap, &last_used);
+				charset, umap);
 		/* Not finding the font isn't fatal */
 		if (code == rufl_FONT_MANAGER_ERROR &&
 				(rufl_fm_error->errnum ==
@@ -991,10 +1243,7 @@ rufl_code rufl_init_scan_font_old(unsigned int font_index)
 		return rufl_OK;
 	}
 
-	/* Shrink-wrap. We only have the one plane so fill in last_used
-	 * as expected by the shrinkwrapping helper and then resize the
-	 * resulting charset manually. */
-	charset->metadata = (charset->metadata & 0xffff0000) | last_used;
+	/* Shrink-wrap. */
 	rufl_init_shrinkwrap_plane(charset);
 	charset2 = realloc(charset, PLANE_SIZE(charset->metadata));
 	if (!charset2) {
@@ -1019,13 +1268,11 @@ rufl_code rufl_init_scan_font_old(unsigned int font_index)
 
 rufl_code rufl_init_scan_font_in_encoding(const char *font_name, 
 		const char *encoding, struct rufl_character_set *charset,
-		struct rufl_unicode_map *umap, unsigned int *last)
+		struct rufl_unicode_map *umap)
 {
 	char string[2] = { 0, 0 };
 	int x_out, y_out;
-	unsigned int byte, bit;
 	unsigned int i;
-	unsigned int last_used = *last;
 	unsigned int u;
 	rufl_code code;
 	font_f font;
@@ -1099,18 +1346,7 @@ rufl_code rufl_init_scan_font_in_encoding(const char *font_name,
 			 * fonts do this) */
 		} else {
 			/* present */
-			if (charset->index[u >> 8] == BLOCK_EMPTY) {
-				charset->index[u >> 8] = last_used;
-				last_used++;
-				if (last_used == 254)
-					/* too many characters */
-					break;
-			}
-
-			byte = (u >> 3) & 31;
-			bit = u & 7;
-			charset->block[charset->index[u >> 8]][byte] |= 
-					1 << bit;
+			mark_codepoint_present(&charset, u);
 		}
 	}
 
@@ -1128,8 +1364,6 @@ rufl_code rufl_init_scan_font_in_encoding(const char *font_name,
 		if (!umap->encoding)
 			return rufl_OUT_OF_MEMORY;
 	}
-
-	*last = last_used;
 
 	return rufl_OK;
 }
@@ -1310,7 +1544,7 @@ rufl_code rufl_init_read_encoding(font_f font,
 	unsigned int i = 0;
 	unsigned int n = 0;
 	int c;
-	char filename[200];
+	char filename[1024];
 	char s[200];
 	FILE *fp;
 
@@ -1324,7 +1558,9 @@ rufl_code rufl_init_read_encoding(font_f font,
 
 	fp = fopen(filename, "r");
 	if (!fp && rufl_old_font_manager) {
-		/* many "symbol" fonts have no encoding file */
+		/* Many "symbol" fonts have no encoding file.
+		 * Use Latin1 if so (as this aligns with the UCS FontManager
+		 * using the /Default encoding, which is basically Latin1) */
 		fp = fopen("Resources:$.Fonts.Encodings.Latin1", "r");
 	}
 	if (!fp)
@@ -1682,6 +1918,7 @@ rufl_code rufl_load_cache(void)
 			else
 				LOG("fread: 0x%x: %s", errno, strerror(errno));
 			free(identifier);
+			identifier = NULL;
 			break;
 		}
 		identifier[len] = 0;
@@ -1695,6 +1932,7 @@ rufl_code rufl_load_cache(void)
 					LOG("fread: 0x%x: %s",
 							errno, strerror(errno));
 				free(identifier);
+				identifier = NULL;
 				break;
 			}
 
@@ -1729,7 +1967,9 @@ rufl_code rufl_load_cache(void)
 					LOG("fread: 0x%x: %s",
 							errno, strerror(errno));
 				free(charset);
+				charset = NULL;
 				free(identifier);
+				identifier = NULL;
 				break;
 			}
 		} while(EXTENSION_FOLLOWS(cur_charset->metadata));
@@ -1747,7 +1987,9 @@ rufl_code rufl_load_cache(void)
 					LOG("fread: 0x%x: %s", errno,
 							strerror(errno));
 				free(charset);
+				charset = NULL;
 				free(identifier);
+				identifier = NULL;
 				break;
 			}
 
@@ -1755,7 +1997,9 @@ rufl_code rufl_load_cache(void)
 			if (!umap) {
 				LOG("malloc(%zu) failed", sizeof *umap);
 				free(charset);
+				charset = NULL;
 				free(identifier);
+				identifier = NULL;
 				fclose(fp);
 				return rufl_OUT_OF_MEMORY;
 			}
@@ -1831,8 +2075,11 @@ rufl_code rufl_load_cache(void)
 					free(map->encoding);
 				}
 				free(umap);
+				umap = NULL;
 				free(charset);
+				charset = NULL;
 				free(identifier);
+				identifier = NULL;
 
 				if (code != rufl_OK)
 					return code;
@@ -1842,9 +2089,13 @@ rufl_code rufl_load_cache(void)
 		}
 
 		/* put in rufl_font_list */
-		entry = lfind(identifier, rufl_font_list,
-				&rufl_font_list_entries,
-				sizeof rufl_font_list[0], rufl_font_list_cmp);
+		entry = NULL;
+		if (identifier) {
+			entry = bsearch(identifier, rufl_font_list,
+					rufl_font_list_entries,
+					sizeof rufl_font_list[0],
+					rufl_font_list_cmp);
+		}
 		if (entry) {
 			entry->charset = charset;
 			entry->umap = umap;
@@ -1864,10 +2115,12 @@ rufl_code rufl_load_cache(void)
 			free(charset);
 		}
 
+		umap = NULL;
 		charset = NULL;
 		size = 0;
 
 		free(identifier);
+		identifier = NULL;
 	}
 	fclose(fp);
 
@@ -1965,7 +2218,7 @@ void rufl_init_status_open(void)
 			wimp_COLOUR_VERY_LIGHT_GREY <<wimp_ICON_BG_COLOUR_SHIFT,
 			{ "" } },
 			{ { 16, -112, 16, -68 }, wimp_ICON_FILLED |
-			wimp_COLOUR_ORANGE << wimp_ICON_BG_COLOUR_SHIFT,
+			((unsigned) wimp_COLOUR_ORANGE) << wimp_ICON_BG_COLOUR_SHIFT,
 			{ "" } },
 			{ { 16, -112, 784, -68 }, wimp_ICON_TEXT |
 			wimp_ICON_HCENTRED | wimp_ICON_VCENTRED |

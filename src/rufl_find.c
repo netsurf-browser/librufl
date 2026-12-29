@@ -15,24 +15,115 @@
 #include "rufl_internal.h"
 
 static int rufl_family_list_cmp(const void *keyval, const void *datum);
+static int rufl_font_list_cmp(const void *keyval, const void *datum);
 static rufl_code rufl_place_in_cache(unsigned int font, unsigned int font_size,
 		const char *encoding, font_f f);
 
+
 /**
- * Find a font family.
+ * Find an alternate font in a given family that can provide a glyph for the
+ * requested codepoint closest to the style requested.
  */
-rufl_code rufl_find_font_family(const char *font_family,
-		rufl_style font_style, unsigned int *font,
-		unsigned int *slanted, struct rufl_character_set **charset)
+rufl_code rufl_find_alternate_font_in_family(unsigned int u,
+		unsigned int current_font, rufl_style font_style,
+		unsigned int *font)
 {
+	struct rufl_family_map_entry_storage k;
+	const struct rufl_family_map_entry_storage *e;
+	const struct rufl_font_list_entry *f = &rufl_font_list[current_font];
+	unsigned int weight = (font_style & 0xf) - 1;
+	unsigned int slant = (font_style & rufl_SLANTED) ? 1 : 0;
+
+	rufl_family_map_entry_populate(&k, f->family, weight, slant, 0);
+
+	/* Search for the closest font within the same family as the
+	 * current font that can provide a glyph for the specified codepoint */
+	e = rufl_family_map_find_closest_with_codepoint(&k, u);
+	if (e == NULL) {
+		*font = NOT_AVAILABLE;
+	} else {
+		rufl_family_map_entry_parse(e, NULL, NULL, NULL, font);
+	}
+
+	return rufl_OK;
+}
+
+/**
+ * Given a Unicode codepoint and desired style, find substitute font with
+   closest style.
+ */
+rufl_code rufl_find_alternate_font(unsigned int u, rufl_style font_style,
+		unsigned int *font)
+{
+	unsigned int font1, font2;
+	unsigned int weight = (font_style & 0xf) - 1;
+	unsigned int slant = (font_style & rufl_SLANTED) ? 1 : 0;
+	rufl_code code;
+
+	font1 = rufl_substitution_table_lookup(u);
+	if (font1 != NOT_AVAILABLE &&
+			 (rufl_font_list[font1].weight != weight ||
+			 rufl_font_list[font1].slant != slant)) {
+		/* seek closer match, placing final answer in font1 */
+		code = rufl_find_alternate_font_in_family(u, font1, font_style,
+				&font2);
+		if (code == rufl_OK && font2 != NOT_AVAILABLE &&
+				font2 != font1) {
+			font1 = font2;
+		}
+	}
+
+	*font = font1;
+	return rufl_OK;
+}
+
+static rufl_code rufl_find_font_family_by_identifier(const char *font_family,
+		unsigned int *font, rufl_style *font_style)
+{
+	/* "font_family" contains a font identifier: direct lookup */
+	const struct rufl_font_list_entry *fe;
+
+	/* We only support a single qualifier */
+	if (strchr(font_family + 1, '\\') != NULL)
+		return rufl_FONT_NOT_FOUND;
+
+	/* There must be at least one character after the qualifier */
+	if (strlen(font_family) < 3)
+		return rufl_FONT_NOT_FOUND;
+
+	/* Ensure the qualifier is F */
+	if (*(font_family + 1) != 'F')
+		return rufl_FONT_NOT_FOUND;
+
+	/* We have a valid identifier string. Search for the font */
+	fe = bsearch(font_family+2, rufl_font_list,
+			rufl_font_list_entries,
+			sizeof rufl_font_list[0], rufl_font_list_cmp);
+	if (!fe)
+		return rufl_FONT_NOT_FOUND;
+
+	*font = fe - rufl_font_list;
+	/* Manufacture the font_style implied by this font */
+	*font_style = (fe->slant ? rufl_SLANTED : 0) |
+		(fe->weight + 1);
+
+	return rufl_OK;
+}
+
+static rufl_code rufl_find_font_family_by_family_and_style(
+		const char *font_family, rufl_style font_style,
+		unsigned int *font)
+{
+	/* "font_family" is a family name: map via family map */
+	struct rufl_family_map_entry_storage k;
+	const struct rufl_family_map_entry_storage *e;
 	const char **family;
-	unsigned int f;
-	unsigned int weight, slant, used_weight;
-	unsigned int search_direction;
+	uint32_t f, slant, weight;
 
 	family = bsearch(font_family, rufl_family_list,
 			rufl_family_list_entries,
-			sizeof rufl_family_list[0], rufl_family_list_cmp);
+			sizeof rufl_family_list[0],
+			rufl_family_list_cmp);
 	if (!family)
 		return rufl_FONT_NOT_FOUND;
 
@@ -40,43 +131,58 @@ rufl_code rufl_find_font_family(const char *font_family,
 	assert(weight <= 8);
 	slant = font_style & rufl_SLANTED ? 1 : 0;
 
-	struct rufl_family_map_entry *e =
-			&rufl_family_map[family - rufl_family_list];
-	used_weight = weight;
-	if (weight <= 2)
-		search_direction = -1;
-	else
-		search_direction = +1;
-	while (1) {
-		if (e->font[used_weight][slant] != NO_FONT) {
-			/* the weight and slant is available */
-			f = e->font[used_weight][slant];
-			break;
-		}
-		if (e->font[used_weight][1 - slant] != NO_FONT) {
-			/* slanted, and non-slanted weight exists, or vv. */
-			f = e->font[used_weight][1 - slant];
-			break;
-		}
-		if (used_weight == 0) {
-			/* searched down without finding a weight: search up */
-			used_weight = weight + 1;
-			search_direction = +1;
-		} else if (used_weight == 8) {
-			/* searched up without finding a weight: search down */
-			used_weight = weight - 1;
-			search_direction = -1;
-		} else {
-			/* try the next weight in the current direction */
-			used_weight += search_direction;
-		}
+	rufl_family_map_entry_populate(&k, family - rufl_family_list, weight,
+			slant, 0);
+
+	/* Find an entry that matches the requested family and style */
+	e = rufl_family_map_find(&k, rufl_family_map_cmp);
+	if (e == NULL) {
+		/* No exact match: search for the closest one */
+		e = rufl_family_map_find_closest(&k);
+		if (e == NULL)
+			return rufl_FONT_NOT_FOUND;
 	}
+
+	rufl_family_map_entry_parse(e, NULL, NULL, NULL, &f);
+
+	*font = f;
+
+	return rufl_OK;
+}
+
+/**
+ * Find a font family.
+ */
+rufl_code rufl_find_font_family(const char *font_family,
+		rufl_style font_style, unsigned int *font,
+		rufl_style *effective_style, unsigned int *slanted,
+		struct rufl_character_set **charset)
+{
+	unsigned int f;
+	rufl_style style = font_style;
+	rufl_code code;
+
+	if (!font_family)
+		return rufl_FONT_NOT_FOUND;
+
+	if (*font_family == '\\') {
+		code = rufl_find_font_family_by_identifier(font_family, &f,
+				&style);
+	} else {
+		code = rufl_find_font_family_by_family_and_style(font_family,
+				font_style, &f);
+	}
+	if (code != rufl_OK)
+		return code;
 
 	if (font)
 		(*font) = f;
 
+	if (effective_style)
+		(*effective_style) = style;
+
 	if (slanted)
-		(*slanted) = slant;
+		(*slanted) = rufl_font_list[f].slant;
 
 	if (charset)
 		(*charset) = rufl_font_list[f].charset;
@@ -163,6 +269,13 @@ int rufl_family_list_cmp(const void *keyval, const void *datum)
 	return strcasecmp(key, *entry);
 }
 
+
+int rufl_font_list_cmp(const void *keyval, const void *datum)
+{
+	const char *key = keyval;
+	const struct rufl_font_list_entry * const entry = datum;
+	return strcasecmp(key, entry->identifier);
+}
 
 /**
  * Place a font into the recent-use cache, making space if necessary.

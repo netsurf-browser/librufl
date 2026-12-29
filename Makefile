@@ -1,6 +1,6 @@
 # Component settings
 COMPONENT := rufl
-COMPONENT_VERSION := 0.1.0
+COMPONENT_VERSION := 0.1.1
 # Default to a static library
 COMPONENT_TYPE ?= lib-static
 
@@ -47,6 +47,8 @@ ifneq ($(findstring clean,$(MAKECMDGOALS)),clean)
     CFLAGS := $(CFLAGS) -I/opt/netsurf/arm-unknown-riscos/env/include
   endif
 endif
+
+TESTCFLAGS := -UNDEBUG
 
 include $(NSBUILD)/Makefile.top
 

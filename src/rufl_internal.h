@@ -121,6 +121,25 @@ struct rufl_unicode_map {
 	struct rufl_unicode_map_entry map[256];
 };
 
+/** Font Manager font type */
+typedef enum {
+	/* These values are structured such that:
+	 *  * bit0 clear means "default encoding" (where "default"
+	 *    for Language fonts is /Base0 and for Symbol fonts is
+	 *    either /Default (UCS) or direct glyph indexing (non-UCS)
+	 *  * bit0 set means a country-specific encoding (for Language
+	 *    fonts) or the presence of an explicit Encoding (for Symbol fonts)
+	 *  * bit1 clear means Language font
+	 *  * bit1 set means Symbol font
+	 *
+	 * This allows us to easily differentiate between the font types
+	 * (and also identify those Language fonts using /Base0 where needed)
+	 */
+	rufl_FM_FONT_TYPE_LANGUAGE_BASE0 = 0,
+	rufl_FM_FONT_TYPE_LANGUAGE_BASEN,
+	rufl_FM_FONT_TYPE_SYMBOL_NO_ENCODING,
+	rufl_FM_FONT_TYPE_SYMBOL_WITH_ENCODING,
+} rufl_fm_font_type;
 
 /** An entry in rufl_font_list. */
 struct rufl_font_list_entry {
@@ -134,27 +153,29 @@ struct rufl_font_list_entry {
 	struct rufl_unicode_map *umap;
 	/** Family that this font belongs to (index in rufl_family_list and
 	 * rufl_family_map). */
-	uint32_t family;
+	uint32_t family: 16;
 	/** Font weight (0 to 8). */
-	uint32_t weight;
+	uint32_t weight: 4;
 	/** Font slant (0 or 1). */
-	uint32_t slant;
+	uint32_t slant: 1;
+	/** Font Manager font type (0 to 3) c.f rufl_fm_font_type */
+	uint32_t fm_type : 2;
+	/* Whether the identifier has components unknown to RUfl (0 or 1) */
+	uint32_t special : 1;
 };
 /** List of all available fonts. */
 extern struct rufl_font_list_entry *rufl_font_list;
 /** Number of entries in rufl_font_list. */
 extern size_t rufl_font_list_entries;
 
-
-/** An entry in rufl_family_map. */
-struct rufl_family_map_entry {
-	/** This style does not exist in this family. */
-#	define NO_FONT UINT_MAX
-	/** Map from weight and slant to index in rufl_font_list, or NO_FONT. */
-	uint32_t font[9][2];
+/** "Public" family map entry type. Assume nothing */
+struct rufl_family_map_entry_storage {
+	uint16_t v[4];
 };
-/** Map from font family to fonts, rufl_family_list_entries entries. */
-extern struct rufl_family_map_entry *rufl_family_map;
+/** Map from font family to fonts. */
+extern struct rufl_family_map_entry_storage *rufl_family_map;
+/** Number of entries in rufl_family_map */
+extern size_t rufl_family_map_entries;
 
 
 /** No font contains this character. */
@@ -192,13 +213,45 @@ extern bool rufl_old_font_manager;
 /** Font manager supports background blending */
 extern bool rufl_can_background_blend;
 
+int rufl_family_map_cmp(const void *e1, const void *e2);
+int rufl_family_map_family_cmp(const void *e1, const void *e2);
+void rufl_family_map_entry_populate(struct rufl_family_map_entry_storage *e,
+		uint32_t family, uint32_t weight, uint32_t slanted,
+		uint32_t font);
+void rufl_family_map_entry_parse(const struct rufl_family_map_entry_storage *e,
+		uint32_t *family, uint32_t *weight, uint32_t *slanted,
+		uint32_t *font);
+struct rufl_family_map_entry_storage *rufl_family_map_prev(
+		const struct rufl_family_map_entry_storage *e);
+struct rufl_family_map_entry_storage *rufl_family_map_next(
+		const struct rufl_family_map_entry_storage *e);
+struct rufl_family_map_entry_storage *rufl_family_map_find(
+		const struct rufl_family_map_entry_storage *k,
+		int (*cmpfunc)(const void *, const void *));
+struct rufl_family_map_entry_storage *rufl_family_map_find_closest(
+		const struct rufl_family_map_entry_storage *k);
+struct rufl_family_map_entry_storage *
+		rufl_family_map_find_closest_with_codepoint(
+		const struct rufl_family_map_entry_storage *k, uint32_t ucs4);
+rufl_code rufl_family_map_append(const struct rufl_family_map_entry_storage *e);
+
+rufl_code rufl_find_alternate_font_in_family(unsigned int u,
+		unsigned int current_font, rufl_style font_style,
+		unsigned int *font);
+rufl_code rufl_find_alternate_font(unsigned int u, rufl_style font_style,
+		unsigned int *font);
 rufl_code rufl_find_font_family(const char *family, rufl_style font_style,
-		unsigned int *font, unsigned int *slanted,
-		struct rufl_character_set **charset);
+		unsigned int *font, rufl_style *effective_style,
+		unsigned int *slanted, struct rufl_character_set **charset);
 rufl_code rufl_find_font(unsigned int font, unsigned int font_size,
 		const char *encoding, font_f *fhandle);
 bool rufl_character_set_test(const struct rufl_character_set *charset,
 		uint32_t u);
+
+rufl_code rufl_select_font_and_codepoint(unsigned int ucs4,
+		unsigned int preferred_font, unsigned int current_font,
+		rufl_style font_style, unsigned int *selected_font,
+		unsigned int *codepoint);
 
 rufl_code rufl_substitution_table_init(void);
 void rufl_substitution_table_fini(void);

@@ -31,7 +31,7 @@ rufl_code rufl_font_metrics(const char *font_family, rufl_style font_style,
 	rufl_code code;
 
 	code = rufl_find_font_family(font_family, font_style, &font,
-			NULL, NULL);
+			NULL, NULL, NULL);
 	if (code != rufl_OK)
 		return code;
 
@@ -126,6 +126,7 @@ rufl_code rufl_glyph_metrics(const char *font_family,
 	struct rufl_character_set *charset;
 	struct rufl_unicode_map_entry *umap_entry = NULL;
 	font_f f;
+	rufl_style style;
 	rufl_code code;
 	font_scan_block block;
 	font_string_flags flags;
@@ -133,18 +134,18 @@ rufl_code rufl_glyph_metrics(const char *font_family,
 
 	/* Find font family containing glyph */
 	code = rufl_find_font_family(font_family, font_style,
-			&font, NULL, &charset);
+			&font, &style, NULL, &charset);
 	if (code != rufl_OK)
 		return code;
 
 	rufl_utf8_read(ustring, length, u);
-	if (charset && rufl_character_set_test(charset, u))
-		font1 = font;
-	else {
-		font1 = rufl_substitution_table_lookup(u);
-		if (font1 == NOT_AVAILABLE)
-			font1 = rufl_CACHE_CORPUS;
-	}
+
+	code = rufl_select_font_and_codepoint(u, font, NOT_AVAILABLE, style,
+			&font1, &u);
+	if (code != rufl_OK)
+		return code;
+	if (font1 == NOT_AVAILABLE)
+		font1 = rufl_CACHE_CORPUS;
 
 	/* Old font managers need the font encoding, too */
 	if (rufl_old_font_manager && font1 != rufl_CACHE_CORPUS) {
@@ -165,6 +166,8 @@ rufl_code rufl_glyph_metrics(const char *font_family,
 		}
 
 		assert(umap_entry != NULL);
+		if (umap_entry == NULL)
+			return rufl_OUT_OF_MEMORY;
 	}
 
 	code = rufl_find_font(font1, font_size, font_encoding, &f);
@@ -253,6 +256,14 @@ rufl_code rufl_glyph_metrics(const char *font_family,
 
 		/* We found the correct umap entry when 
 		 * looking for the font encoding */
+		if (umap_entry == NULL) {
+			/* This cannot happen, but static analysis tools
+			 * that hallucinate rufl_old_font_manager changing
+			 * underneath us (it can't) get confused. So check
+			 * that the impossible cannot happen. */
+			assert(0);
+			return rufl_OUT_OF_MEMORY;
+		}
 		s[0] = umap_entry->c;
 		s[1] = 0;
 
